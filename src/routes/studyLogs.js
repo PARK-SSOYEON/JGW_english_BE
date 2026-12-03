@@ -32,41 +32,58 @@ router.get('/', authMiddleware, async (req, res) => {
     }
     
     const [rows] = await pool.query(`
-    SELECT sl.*,
-           s.name   AS student_name,
-           s.school AS student_school,
-           s.grade  AS student_grade,
-           sc.required_minutes,
-           sc.done_minutes
-    FROM study_logs sl
-    JOIN students s ON sl.student_id = s.id
-    LEFT JOIN schedules sc ON sl.schedule_id = sc.id
-    ${whereClause}
-    ORDER BY sl.start_time DESC
-  `, params)
+        SELECT sl.*,
+               s.name   AS student_name,
+               s.school AS student_school,
+               s.grade  AS student_grade,
+               sc.required_minutes,
+               sc.done_minutes
+        FROM study_logs sl
+                 JOIN students s ON sl.student_id = s.id
+                 LEFT JOIN schedules sc ON sl.schedule_id = sc.id
+            ${whereClause}
+        ORDER BY sl.start_time DESC
+    `, params)
     
     res.json(rows)
 })
 
 // POST /api/study-logs/start
 router.post('/start', authMiddleware, async (req, res) => {
-    const { student_id, schedule_id } = req.body;
+    const { student_id, schedule_id, event_id } = req.body;
     if (!student_id) return res.status(400).json({ error: 'student_id 필요' });
     
     const todayStr = kstDateStr();
     
+    // 자습왕 자습: 오늘 진행 중인 이벤트여야 하고, 남은 강제자습이 있으면 시작할 수 없음
+    if (event_id) {
+        if (schedule_id) return res.status(400).json({ error: '강제자습과 자습왕 자습을 함께 시작할 수 없습니다.' });
+        const [events] = await pool.query(
+            `SELECT id FROM study_events WHERE id = ? AND ? BETWEEN start_date AND end_date`,
+            [event_id, todayStr]
+        );
+        if (!events.length) return res.status(400).json({ error: '진행 중인 자습왕 이벤트가 아닙니다.' });
+        const [forced] = await pool.query(
+            `SELECT id FROM schedules
+             WHERE student_id = ? AND type = 'study' AND status IN ('pending', 'in_progress')
+             LIMIT 1`,
+            [student_id]
+        );
+        if (forced.length) return res.status(409).json({ error: '남은 강제자습이 있어 일반 자습을 시작할 수 없습니다. 강제자습으로 시작해주세요.' });
+    }
+    
     const [active] = await pool.query(
         `SELECT id FROM study_logs
-     WHERE student_id = ? AND DATE(start_time) = ? AND end_time IS NULL`,
+         WHERE student_id = ? AND DATE(start_time) = ? AND end_time IS NULL`,
         [student_id, todayStr]
     );
     if (active.length) return res.status(409).json({ error: '이미 자습이 진행 중입니다.' });
     
     const nowKST = kstDateTimeStr();
     const [result] = await pool.query(
-        `INSERT INTO study_logs (student_id, schedule_id, log_date, start_time)
-     VALUES (?, ?, ?, ?)`,
-        [student_id, schedule_id || null, todayStr, nowKST]
+        `INSERT INTO study_logs (student_id, schedule_id, event_id, log_date, start_time)
+         VALUES (?, ?, ?, ?, ?)`,
+        [student_id, schedule_id || null, event_id || null, todayStr, nowKST]
     );
     
     if (schedule_id) {
@@ -88,9 +105,9 @@ router.post('/start', authMiddleware, async (req, res) => {
 router.post('/:id/end', authMiddleware, async (req, res) => {
     const [logs] = await pool.query(
         `SELECT sl.*, sc.required_minutes, sc.done_minutes, sc.status AS schedule_status
-     FROM study_logs sl
-     LEFT JOIN schedules sc ON sl.schedule_id = sc.id
-     WHERE sl.id = ?`,
+         FROM study_logs sl
+                  LEFT JOIN schedules sc ON sl.schedule_id = sc.id
+         WHERE sl.id = ?`,
         [req.params.id]
     );
     if (!logs.length) return res.status(404).json({ error: '로그를 찾을 수 없습니다.' });
@@ -103,9 +120,9 @@ router.post('/:id/end', authMiddleware, async (req, res) => {
     const actualMinutes = Math.max(Math.floor((new Date(endStr) - new Date(startStr)) / 60000), 0);
     const [[remainRow]] = await pool.query(
         `SELECT GREATEST(sc.required_minutes - sc.done_minutes - ?, 0) AS remain_minutes
-     FROM schedules sc
-     JOIN study_logs sl ON sc.id = sl.schedule_id
-     WHERE sl.id = ?`,
+         FROM schedules sc
+                  JOIN study_logs sl ON sc.id = sl.schedule_id
+         WHERE sl.id = ?`,
         [actualMinutes, req.params.id]
     );
     
@@ -119,7 +136,7 @@ router.post('/:id/end', authMiddleware, async (req, res) => {
     const todayStr = kstDateStr();
     await pool.query(
         `INSERT INTO attendance_logs (student_id, log_date, purpose, note)
-     VALUES (?, ?, 'study', '하원')`,
+         VALUES (?, ?, 'study', '하원')`,
         [log.student_id, todayStr]
     );
     
@@ -130,10 +147,10 @@ router.post('/:id/end', authMiddleware, async (req, res) => {
         
         await pool.query(
             `UPDATE schedules
-       SET done_minutes = ?,
-           status = ?,
-           completed_at = IF(?, ?, NULL)
-       WHERE id = ?`,
+             SET done_minutes = ?,
+                 status = ?,
+                 completed_at = IF(?, ?, NULL)
+             WHERE id = ?`,
             [
                 newDone,
                 scheduleCompleted ? 'completed' : 'in_progress',
@@ -232,7 +249,7 @@ router.post('/checkout', authMiddleware, async (req, res) => {
     const todayStr = kstDateStr();
     await pool.query(
         `INSERT INTO attendance_logs (student_id, log_date, purpose, note)
-     VALUES (?, ?, 'general', '하원')`,
+         VALUES (?, ?, 'general', '하원')`,
         [student_id, todayStr]
     );
     res.json({ message: '하원 기록 완료' });
@@ -254,7 +271,7 @@ router.delete('/:id', authMiddleware, superOnly, async (req, res) => {
         );
         await pool.query(
             `UPDATE schedules SET status = 'in_progress', completed_at = NULL
-       WHERE id = ? AND status = 'completed'`,
+             WHERE id = ? AND status = 'completed'`,
             [schedule_id]
         );
     }
