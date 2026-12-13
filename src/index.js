@@ -24,6 +24,7 @@ app.use('/api/admins',      require('./routes/admins'));
 app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/seasons', require('./routes/seasons'));
 app.use('/api/study-events', require('./routes/studyEvents'));
+app.use('/api/settings', require('./routes/settings'));
 
 
 app.use((err, req, res, _next) => {
@@ -34,6 +35,10 @@ app.use((err, req, res, _next) => {
 app.listen(PORT, () => {
     console.log(`🚀 서버 실행 중: http://localhost:${PORT}`);
 });
+
+// 학원 설정 테이블·지각 컬럼 준비 (src/lib/settings.js)
+require('./lib/settings').ensureSettingsSchema()
+    .catch((e) => console.error('학원 설정 준비 오류:', e));
 
 // 마감일 지난 일정 만료 + 경고 처리 (src/jobs/expiry.js)
 require('./jobs/expiry').startExpiryJob();

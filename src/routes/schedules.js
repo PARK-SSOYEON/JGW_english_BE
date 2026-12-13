@@ -1,15 +1,10 @@
 const router = require('express').Router();
 const { pool } = require('../db');
 const { authMiddleware, superOnly } = require('../middleware/auth');
+const { getSettings, calcRequiredMinutes } = require('../lib/settings');
 
-function calcMinutes(f_homework, f_retest) {
-  const count = (f_homework ? 1 : 0) + (f_retest ? 1 : 0);
-  if (count === 1) return 180;
-  if (count >= 2)  return 420;
-  return null;
-}
-
-function calcDeadline(dayOfWeek, scheduledDate) {
+// 마감일 = 다음 수업 전날. 그날이 휴무일이면 휴무일이 아닌 날까지 앞당김
+function calcDeadline(dayOfWeek, scheduledDate, closedDays = []) {
   const base = new Date(scheduledDate + 'T00:00:00+09:00');
   let daysUntilNext = (dayOfWeek - base.getDay() + 7) % 7;
   if (daysUntilNext === 0) daysUntilNext = 7;
@@ -17,7 +12,7 @@ function calcDeadline(dayOfWeek, scheduledDate) {
   nextClassDate.setDate(base.getDate() + daysUntilNext);
   const deadline = new Date(nextClassDate);
   deadline.setDate(nextClassDate.getDate() - 1);
-  if (dayOfWeek === 2 && deadline.getDay() === 1) {
+  for (let i = 0; i < 6 && closedDays.includes(deadline.getDay()); i++) {
     deadline.setDate(deadline.getDate() - 1);
   }
   return deadline.toISOString().slice(0, 10);
@@ -26,10 +21,10 @@ function calcDeadline(dayOfWeek, scheduledDate) {
 // GET /api/schedules
 router.get('/', authMiddleware, async (req, res) => {
   const { type, season_id } = req.query;
-
+  
   let seasonFilter = ''
   const params = []
-
+  
   if (season_id) {
     const [seasons] = await pool.query('SELECT start_date, end_date FROM seasons WHERE id = ?', [season_id])
     if (seasons.length) {
@@ -38,36 +33,35 @@ router.get('/', authMiddleware, async (req, res) => {
       params.push(start_date, end_date)
     }
   }
-
+  
   const sql = `
-    SELECT sch.*,
-           s.name  AS student_name,
-           s.grade AS grade,
-           s.school AS student_school,
-           GROUP_CONCAT(DISTINCT c.name SEPARATOR ', ') AS class_names,
-           COALESCE((
-             SELECT SUM(sl.actual_minutes)
-             FROM study_logs sl
-             WHERE sl.schedule_id = sch.id
-               AND sl.end_time IS NOT NULL
-           ), 0) AS done_minutes
-    FROM schedules sch
-    JOIN students s ON sch.student_id = s.id
-    LEFT JOIN student_classes sc ON s.id = sc.student_id ${season_id ? 'AND sc.season_id = ?' : ''}
-    LEFT JOIN classes c ON sc.class_id = c.id
-    WHERE 1=1
-    ${type ? ' AND sch.type = ?' : ''}
-    ${seasonFilter}
-    GROUP BY sch.id
-    ORDER BY sch.created_at DESC
-  `
-
-  // 파라미터 순서: season_id(JOIN용) → type → seasonFilter(날짜범위)
-  const joinParams = []
-  if (season_id) joinParams.push(season_id)
-  if (type) joinParams.push(type)
-
-  const [rows] = await pool.query(sql, [...joinParams, ...params])
+  SELECT sch.*,
+         s.name  AS student_name,
+         s.grade AS grade,
+         s.school AS student_school,
+         GROUP_CONCAT(DISTINCT c.name SEPARATOR ', ') AS class_names,
+         COALESCE((
+           SELECT SUM(sl.actual_minutes)
+           FROM study_logs sl
+           WHERE sl.schedule_id = sch.id
+             AND sl.end_time IS NOT NULL
+         ), 0) AS done_minutes
+  FROM schedules sch
+  JOIN students s ON sch.student_id = s.id
+  LEFT JOIN student_classes sc ON s.id = sc.student_id ${season_id ? 'AND sc.season_id = ?' : ''}
+  LEFT JOIN classes c ON sc.class_id = c.id
+  WHERE 1=1
+  ${type ? ' AND sch.type = ?' : ''}
+  ${seasonFilter}
+  GROUP BY sch.id
+  ORDER BY sch.created_at DESC
+`
+  
+  if (type) params.unshift(type)  // type이 있으면 앞에 삽입
+  // 반 이름은 선택한 시즌의 반만 (학생 목록 /api/students 와 같은 방식)
+  if (season_id) params.unshift(season_id)
+  
+  const [rows] = await pool.query(sql, params)
   res.json(rows)
 })
 
@@ -93,11 +87,19 @@ router.get('/week', authMiddleware, async (req, res) => {
 // POST /api/schedules
 router.post('/', authMiddleware, async (req, res) => {
   // ← scheduled_time 추가
-  const { student_id, type, scheduled_date, scheduled_time, f_homework, f_retest, deadline_date, note } = req.body;
+  const { student_id, type, scheduled_date, scheduled_time, f_homework, f_retest, is_late, deadline_date, note } = req.body;
   if (!student_id || !type || !scheduled_date)
     return res.status(400).json({ error: '필수 항목 누락' });
   
-  const required_minutes = type === 'study' ? calcMinutes(f_homework, f_retest) : null;
+  const settings = await getSettings();
+  const scheduledDow = new Date(scheduled_date + 'T00:00:00Z').getUTCDay();
+  if (settings.closed_days.includes(scheduledDow))
+    return res.status(400).json({ error: '휴무일에는 일정을 등록할 수 없습니다.' });
+  
+  const isStudy = type === 'study';
+  const required_minutes = isStudy ? calcRequiredMinutes({ f_homework, f_retest, is_late }, settings) : null;
+  if (isStudy && !required_minutes)
+    return res.status(400).json({ error: '자습 사유(숙제X·시험X·지각)를 하나 이상 선택해주세요.' });
   
   //TODO - FIX
   let finalDeadline = deadline_date || null;
@@ -109,17 +111,17 @@ router.post('/', authMiddleware, async (req, res) => {
         [student_id]
     );
     if (classRows.length) {
-      finalDeadline = calcDeadline(classRows[0].day_of_week, scheduled_date);
+      finalDeadline = calcDeadline(classRows[0].day_of_week, scheduled_date, settings.closed_days);
     }
   }
   
   const [result] = await pool.query(
       `INSERT INTO schedules
-       (student_id, type, scheduled_date, scheduled_time, f_homework, f_retest,
+       (student_id, type, scheduled_date, scheduled_time, f_homework, f_retest, is_late,
         required_minutes, done_minutes, deadline_date, status, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?)`,
       [student_id, type, scheduled_date, scheduled_time || null,
-        f_homework ? 1 : 0, f_retest ? 1 : 0,
+        isStudy && f_homework ? 1 : 0, isStudy && f_retest ? 1 : 0, isStudy && is_late ? 1 : 0,
         required_minutes, finalDeadline, note || null]
   );
   res.status(201).json({ id: result.insertId, message: '일정 등록 완료', required_minutes, deadline_date: finalDeadline });
@@ -127,7 +129,7 @@ router.post('/', authMiddleware, async (req, res) => {
 
 // PATCH /api/schedules/:id
 router.patch('/:id', authMiddleware, async (req, res) => {
-  const { scheduled_date, scheduled_time, f_homework, f_retest, deadline_date, status, note } = req.body;
+  const { scheduled_date, scheduled_time, f_homework, f_retest, is_late, deadline_date, status, note } = req.body;
   const fields = [];
   const params = [];
   
@@ -136,16 +138,30 @@ router.patch('/:id', authMiddleware, async (req, res) => {
   if (deadline_date  !== undefined) { fields.push('deadline_date = ?');  params.push(deadline_date); }
   if (note           !== undefined) { fields.push('note = ?');           params.push(note); }
   
-  if (f_homework !== undefined || f_retest !== undefined) {
+  // 자습 사유가 실제로 바뀐 경우에만 필요 시간을 현재 설정으로 다시 계산
+  // (설정을 바꿔도 이미 등록된 일정의 시간은 그대로 유지)
+  if (f_homework !== undefined || f_retest !== undefined || is_late !== undefined) {
     const [cur] = await pool.query(
-        'SELECT f_homework, f_retest FROM schedules WHERE id = ?', [req.params.id]
+        'SELECT type, f_homework, f_retest, is_late FROM schedules WHERE id = ?', [req.params.id]
     );
-    if (cur.length) {
-      const newFH = f_homework !== undefined ? f_homework : !!cur[0].f_homework;
-      const newFR = f_retest   !== undefined ? f_retest   : !!cur[0].f_retest;
-      fields.push('f_homework = ?');       params.push(newFH ? 1 : 0);
-      fields.push('f_retest = ?');         params.push(newFR ? 1 : 0);
-      fields.push('required_minutes = ?'); params.push(calcMinutes(newFH, newFR));
+    if (cur.length && cur[0].type === 'study') {
+      const next = {
+        f_homework: f_homework !== undefined ? !!f_homework : !!cur[0].f_homework,
+        f_retest:   f_retest   !== undefined ? !!f_retest   : !!cur[0].f_retest,
+        is_late:    is_late    !== undefined ? !!is_late    : !!cur[0].is_late,
+      };
+      const changed = next.f_homework !== !!cur[0].f_homework
+          || next.f_retest !== !!cur[0].f_retest
+          || next.is_late  !== !!cur[0].is_late;
+      if (changed) {
+        const required = calcRequiredMinutes(next, await getSettings());
+        if (!required)
+          return res.status(400).json({ error: '자습 사유(숙제X·시험X·지각)를 하나 이상 선택해주세요.' });
+        fields.push('f_homework = ?');       params.push(next.f_homework ? 1 : 0);
+        fields.push('f_retest = ?');         params.push(next.f_retest ? 1 : 0);
+        fields.push('is_late = ?');          params.push(next.is_late ? 1 : 0);
+        fields.push('required_minutes = ?'); params.push(required);
+      }
     }
   }
   

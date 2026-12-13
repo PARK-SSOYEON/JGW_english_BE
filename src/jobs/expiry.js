@@ -47,7 +47,7 @@ async function runExpiry() {
              WHERE sc.status = 'expired'
                AND sc.type = 'study'
                AND sc.warned_at IS NULL
-             FOR UPDATE`
+                 FOR UPDATE`
         );
         
         const byStudent = new Map();
@@ -99,7 +99,7 @@ function scheduleDaily() {
     }, msUntilNextRun());
 }
 
-// 서버 시작 직후 한 번(재시작으로 놓친 날 보충), 이후 매일 한국 시각 00:05
+// 매일 한국 시각 00:05에만 실행 (서버 시작 시에는 실행하지 않음)
 async function startExpiryJob() {
     try {
         await ensureWarnedAtColumn();
@@ -107,9 +107,8 @@ async function startExpiryJob() {
         console.error('warned_at 컬럼 준비 오류:', e);
         return;
     }
-    await runExpiry();
     scheduleDaily();
-    console.log('⏰ 만료 처리: 서버 시작 시 + 매일 00:05 (KST)');
+    console.log('⏰ 만료 처리: 매일 00:05 (KST)');
 }
 
 module.exports = { startExpiryJob, runExpiry };
